@@ -33,7 +33,16 @@ describe('songToMidi', () => {
     expect(o).toBe(b.length);
     // 500000 µs per quarter = 0x07A120
     expect([...chunks[0]].join(',')).toContain([0xff, 0x51, 0x03, 0x07, 0xa1, 0x20].join(','));
+    // no sharps or flats, major
+    expect([...chunks[0]].join(',')).toContain([0xff, 0x59, 0x02, 0, 0].join(','));
     const noteOns = [...chunks[1]].filter((x, i, a) => x === 0x90 && a[i + 2] === 90).length;
     expect(noteOns).toBe(2);
+  });
+
+  it('writes the key signature', () => {
+    const song = createSong();
+    song.key = { tonicPc: 2, mode: 'minor', chosenByUser: true }; // D minor: one flat
+    const b = songToMidi(song);
+    expect([...b].join(',')).toContain([0xff, 0x59, 0x02, 0xff, 1].join(','));
   });
 });

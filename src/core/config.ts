@@ -46,6 +46,24 @@ export const MODES = {
 
 export type InputMode = keyof typeof MODES;
 
+// Key detection and scale snapping (plan section 6).
+export const KEY = {
+  strongBeat: 1.5, // weight multiplier for notes on beats 1 and 3
+  finalNote: 2,
+  firstNote: 1.25,
+  outsidePenalty: 2, // step A: weight outside the set counts against it this many times
+  normTotal: 10, // weights are scaled to sum to this, so the fixed bonuses weigh the same for any tune length
+  setMargin: 0.08, // step A keeps every set within this share of the best score
+  endsOnTonic: 4,
+  startsOnTonicOrFifth: 1,
+  locrianPenalty: 6,
+  softmaxTemp: 5, // in normalized score units; a clear tune gets about 80% on its best key
+  maxCandidates: 3,
+  minDistinctPcs: 5, // fewer distinct notes: always flagged ambiguous
+  closeRatio: 0.6, // second candidate this close to the first: ambiguous
+  snapCents: 35, // snap only if the sung pitch is within this of the midpoint toward a scale note
+};
+
 export const SEGMENT = {
   // Voicing (plan section 4, retuned on real iPhone takes): phone recordings
   // without automatic gain are so quiet that loudness barely separates a note

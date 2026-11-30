@@ -12,9 +12,10 @@ Sound is analysed on the device and never stored or sent: only pitch and timing 
    - tap empty space to add a note, tap a note to select it
    - drag a note to move it, drag its right edge to resize it
    - **Octave** buttons move everything up or down (whistling sits two octaves above where it is shown)
-4. **Export MIDI** opens the share sheet on a phone, or downloads the file on a computer.
+4. **Key** shows the detected key. Tap it to see the likely keys with the reasons, pick one, transpose, hear the tune in another mode, snap recorded notes to the scale, or show only the scale's rows.
+5. **Export MIDI** opens the share sheet on a phone, or downloads the file on a computer.
 
-The song is saved in the browser automatically.
+Songs are saved in the browser automatically. **Songs** lists them, starts a new one, and saves or opens a song file (`.siffle.json`) as a backup.
 
 ## Develop
 
@@ -34,6 +35,6 @@ Open the app with `?debug=1` to keep the audio of a take in memory and save it, 
 
 ## Status
 
-Milestone 1 of the [implementation plan](https://claude.ai/artifact/NS6wA5nScJ5Gc6qzwQpnYE): whistle to a click, notes, piano roll editing, playback, MIDI export.
+Milestones 1 and 2 of the [implementation plan](https://claude.ai/artifact/NS6wA5nScJ5Gc6qzwQpnYE): whistle to a click, notes, piano roll editing, playback, MIDI export; key and mode detection with explanations, scale display and snapping, transpose and change of mode, song list and project files.
 
-Next: key and mode detection, scale display, chord suggestions with explanations, sections and overdubs, staff notation.
+Next: chord suggestions with explanations (milestone 3), sections and overdubs, staff notation.

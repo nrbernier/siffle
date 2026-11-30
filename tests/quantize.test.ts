@@ -115,3 +115,27 @@ describe('full pipeline', () => {
     expect(q.notes.map((n) => n.startTick)).toEqual([0, 240, 480, 720, 960, 1200, 1440, 1680]);
   });
 });
+
+describe('re-quantizing', () => {
+  it('a different grid and back restores identical ticks', () => {
+    const starts = [0.04, 0.52, 1.02, 1.27, 1.49, 2.03, 2.71, 3.02, 3.48];
+    const t = take(starts, 0.3);
+    const strip = (r: ReturnType<typeof quantizeTake>) => r.notes.map((n) => [n.startTick, n.durTick, n.pitch]);
+    for (const g of ['e', 's', 'et', 'auto'] as const) {
+      const first = quantizeTake(t, g, 1920);
+      for (const other of ['e', 's', 'et'] as const) {
+        const via = quantizeTake(first.notes.map((n) => ({ raw: n.raw!, pitch: n.pitch, vel: n.vel })), other, 1920);
+        const back = quantizeTake(via.notes.map((n) => ({ raw: n.raw!, pitch: n.pitch, vel: n.vel })), g, 1920);
+        // notes dropped by a coarser grid stay dropped; the survivors land where they were
+        const firstMap = new Map(first.notes.map((n) => [n.raw!.startBeat, [n.startTick, n.durTick]]));
+        for (const n of back.notes) expect(firstMap.has(n.raw!.startBeat)).toBe(true);
+        if (via.notes.length === first.notes.length) expect(strip(back)).toEqual(strip(first));
+      }
+    }
+  });
+
+  it('keeps the snapped-from pitch', () => {
+    const r = quantizeTake([{ pitch: 60, vel: 80, snappedFrom: 61, raw: { startBeat: 0, durBeat: 1, pitchFloat: 60.7 } }], 'e', 1920);
+    expect(r.notes[0].snappedFrom).toBe(61);
+  });
+});

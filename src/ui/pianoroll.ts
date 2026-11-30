@@ -1,15 +1,20 @@
 // Canvas piano roll with touch editing (plan section 9).
 // Tap empty space: add a note (or deselect). Tap a note: select it.
 // Drag a note: move. Drag its right edge: resize. Drag empty space: pan.
+// With a key, rows outside the scale are shaded and notes are coloured by
+// scale degree; "fold" hides the rows outside the scale (plan section 9).
 
 import { PPQ } from '../core/config';
 import type { Note } from '../core/model';
+import { degreeOf, inScale, spellPitch, type Key } from '../core/theory';
 import { clamp, isBlackKey, noteName } from '../core/util';
 
 export interface RollCallbacks {
   getNotes(): Note[];
   getLengthTicks(): number;
   getBeatsPerBar(): number;
+  /** The key to show, or null before there is one. */
+  getKey(): Key | null;
   onAdd(tick: number, pitch: number): void;
   onMove(id: string, tick: number, pitch: number): void;
   onResize(id: string, durTick: number): void;
@@ -26,7 +31,7 @@ type Drag =
   | { kind: 'none' }
   | { kind: 'pending'; x: number; y: number; hit: Note | null; edge: boolean; sx: number; sy: number }
   | { kind: 'pan'; x: number; y: number; sx: number; sy: number }
-  | { kind: 'move'; note: Note; dTick: number; dPitch: number; x: number; y: number; lastPitch: number }
+  | { kind: 'move'; note: Note; dTick: number; dRows: number; x: number; y: number; lastPitch: number }
   | { kind: 'resize'; note: Note; dur: number; x: number };
 
 const MIN_PITCH = 24;
@@ -44,6 +49,8 @@ export class PianoRoll {
   playhead: number | null = null;
   trace: TracePoint[] = [];
   recording = false;
+  /** Hide rows outside the key's scale. */
+  fold = false;
 
   private ctx: CanvasRenderingContext2D;
   private w = 0;
@@ -51,6 +58,9 @@ export class PianoRoll {
   private drag: Drag = { kind: 'none' };
   private colors: Record<string, string> = {};
   private raf = 0;
+  private rows: number[] = []; // visible pitches, top (high) to bottom
+  private rowIndex = new Map<number, number>();
+  private rowsSig = '';
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -68,15 +78,19 @@ export class PianoRoll {
       this.draw();
     });
     canvas.addEventListener('wheel', (e) => this.wheel(e), { passive: false });
+    for (let p = MAX_PITCH; p >= MIN_PITCH; p--) this.rows.push(p);
+    this.rowIndex = new Map(this.rows.map((p, i) => [p, i]));
+    this.rowsSig = 'all';
     this.resize();
     this.scrollY = (MAX_PITCH - 72) * this.rowH;
   }
 
   private readColors(): void {
     const cs = getComputedStyle(document.documentElement);
-    for (const k of ['bg', 'row-black', 'grid', 'grid-strong', 'ink', 'ink-soft', 'note', 'note-edge', 'accent', 'gutter']) {
+    for (const k of ['bg', 'row-black', 'grid', 'grid-strong', 'ink', 'ink-soft', 'note', 'note-edge', 'accent', 'gutter', 'tonic-row', 'chromatic']) {
       this.colors[k] = cs.getPropertyValue('--' + k).trim();
     }
+    for (let d = 0; d < 7; d++) this.colors['deg' + d] = cs.getPropertyValue('--deg' + d).trim();
     this.draw();
   }
 
@@ -96,22 +110,65 @@ export class PianoRoll {
 
   // --- geometry -----------------------------------------------------------
 
+  /** Rebuild the visible rows when the key or the fold setting changes. */
+  private syncRows(): void {
+    const key = this.fold ? this.cb.getKey() : null;
+    const sig = key ? `${key.tonicPc}:${key.mode}` : 'all';
+    if (sig === this.rowsSig && this.rows.length) return;
+    // keep the pitch at the middle of the view in place
+    const mid = this.rows.length ? this.pitchAtFloat(this.h / 2) : null;
+    this.rowsSig = sig;
+    this.rows = [];
+    for (let p = MAX_PITCH; p >= MIN_PITCH; p--) if (!key || inScale(p, key)) this.rows.push(p);
+    this.rowIndex = new Map(this.rows.map((p, i) => [p, i]));
+    if (mid !== null) {
+      this.scrollY = this.rowPos(mid) * this.rowH - this.h / 2;
+      this.clampScroll();
+    }
+  }
+
+  /** Row position of a pitch, fractional for pitches between visible rows. */
+  private rowPos(pitch: number): number {
+    const exact = this.rowIndex.get(pitch);
+    if (exact !== undefined) return exact;
+    const rows = this.rows;
+    if (pitch >= rows[0]) return rows[0] - pitch;
+    if (pitch <= rows[rows.length - 1]) return rows.length - 1 + (rows[rows.length - 1] - pitch);
+    let i = 0;
+    while (rows[i + 1] > pitch) i++;
+    return i + (rows[i] - pitch) / (rows[i] - rows[i + 1]);
+  }
+
+  private pitchAtFloat(y: number): number {
+    const pos = (y + this.scrollY) / this.rowH - 0.5;
+    const i = clamp(Math.floor(pos), 0, this.rows.length - 2);
+    const f = pos - i;
+    return this.rows[i] - f * (this.rows[i] - this.rows[i + 1]);
+  }
+
+  /** The pitch a dragged note lands on after moving by some rows. */
+  private movedPitch(pitch: number, dRows: number): number {
+    if (!dRows) return pitch;
+    const from = Math.round(this.rowPos(pitch));
+    return this.rows[clamp(from + dRows, 0, this.rows.length - 1)];
+  }
+
   private x(tick: number): number {
     return this.gutter + (tick / PPQ) * this.pxPerBeat - this.scrollX;
   }
   private y(pitch: number): number {
-    return (MAX_PITCH - pitch) * this.rowH - this.scrollY;
+    return this.rowPos(pitch) * this.rowH - this.scrollY;
   }
   private tickAt(x: number): number {
     return ((x - this.gutter + this.scrollX) / this.pxPerBeat) * PPQ;
   }
   private pitchAt(y: number): number {
-    return MAX_PITCH - Math.floor((y + this.scrollY) / this.rowH);
+    return this.rows[clamp(Math.floor((y + this.scrollY) / this.rowH), 0, this.rows.length - 1)];
   }
 
   private clampScroll(): void {
     const contentW = (this.cb.getLengthTicks() / PPQ) * this.pxPerBeat + 40;
-    const contentH = (MAX_PITCH - MIN_PITCH + 1) * this.rowH;
+    const contentH = Math.max(1, this.rows.length) * this.rowH;
     this.scrollX = clamp(this.scrollX, 0, Math.max(0, contentW - (this.w - this.gutter)));
     this.scrollY = clamp(this.scrollY, 0, Math.max(0, contentH - this.h));
   }
@@ -127,8 +184,9 @@ export class PianoRoll {
   /** Scroll so the given pitches are in view. */
   centerOn(pitches: number[]): void {
     if (!pitches.length) return;
-    const mid = (Math.min(...pitches) + Math.max(...pitches)) / 2;
-    this.scrollY = (MAX_PITCH - mid) * this.rowH - this.h / 2;
+    this.syncRows();
+    const mid = (this.rowPos(Math.min(...pitches)) + this.rowPos(Math.max(...pitches))) / 2;
+    this.scrollY = (mid + 0.5) * this.rowH - this.h / 2;
     this.scrollX = 0;
     this.clampScroll();
     this.draw();
@@ -146,7 +204,7 @@ export class PianoRoll {
   followPitch(pitch: number): void {
     const y = this.y(pitch);
     if (y < this.rowH * 2 || y > this.h - this.rowH * 3) {
-      this.scrollY = (MAX_PITCH - pitch) * this.rowH - this.h / 2;
+      this.scrollY = this.rowPos(pitch) * this.rowH - this.h / 2;
       this.clampScroll();
     }
   }
@@ -189,13 +247,13 @@ export class PianoRoll {
       if (d.hit && d.hit.id === this.selectedId) {
         this.drag = d.edge
           ? { kind: 'resize', note: d.hit, dur: d.hit.durTick, x: d.x }
-          : { kind: 'move', note: d.hit, dTick: 0, dPitch: 0, x: d.x, y: d.y, lastPitch: d.hit.pitch };
+          : { kind: 'move', note: d.hit, dTick: 0, dRows: 0, x: d.x, y: d.y, lastPitch: d.hit.pitch };
       } else if (d.hit && d.edge) {
         this.select(d.hit.id);
         this.drag = { kind: 'resize', note: d.hit, dur: d.hit.durTick, x: d.x };
       } else if (d.hit) {
         this.select(d.hit.id);
-        this.drag = { kind: 'move', note: d.hit, dTick: 0, dPitch: 0, x: d.x, y: d.y, lastPitch: d.hit.pitch };
+        this.drag = { kind: 'move', note: d.hit, dTick: 0, dRows: 0, x: d.x, y: d.y, lastPitch: d.hit.pitch };
       } else {
         this.drag = { kind: 'pan', x: d.x, y: d.y, sx: d.sx, sy: d.sy };
       }
@@ -209,8 +267,8 @@ export class PianoRoll {
       const len = this.cb.getLengthTicks();
       g.dTick = Math.round((((x - g.x) / this.pxPerBeat) * PPQ) / this.snap) * this.snap;
       g.dTick = clamp(g.dTick, -g.note.startTick, len - g.note.startTick - this.snap);
-      g.dPitch = -Math.round((y - g.y) / this.rowH);
-      const p = clamp(g.note.pitch + g.dPitch, MIN_PITCH, MAX_PITCH);
+      g.dRows = Math.round((y - g.y) / this.rowH);
+      const p = this.movedPitch(g.note.pitch, g.dRows);
       if (p !== g.lastPitch) {
         g.lastPitch = p;
         this.cb.onPreview(p);
@@ -246,8 +304,8 @@ export class PianoRoll {
           this.cb.onAdd(tick, pitch);
         }
       }
-    } else if (d.kind === 'move' && (d.dTick !== 0 || d.dPitch !== 0)) {
-      this.cb.onMove(d.note.id, d.note.startTick + d.dTick, clamp(d.note.pitch + d.dPitch, MIN_PITCH, MAX_PITCH));
+    } else if (d.kind === 'move' && (d.dTick !== 0 || this.movedPitch(d.note.pitch, d.dRows) !== d.note.pitch)) {
+      this.cb.onMove(d.note.id, d.note.startTick + d.dTick, this.movedPitch(d.note.pitch, d.dRows));
     } else if (d.kind === 'resize' && d.dur !== d.note.durTick) {
       this.cb.onResize(d.note.id, d.dur);
     }
@@ -286,26 +344,38 @@ export class PianoRoll {
   }
 
   private paint(): void {
+    this.syncRows();
     const { ctx, w, h, colors: c } = this;
+    const key = this.cb.getKey();
     const len = this.cb.getLengthTicks();
     const bpb = this.cb.getBeatsPerBar();
     ctx.fillStyle = c.bg;
     ctx.fillRect(0, 0, w, h);
 
-    const top = Math.min(MAX_PITCH, this.pitchAt(0));
-    const bottom = Math.max(MIN_PITCH, this.pitchAt(h));
+    const firstRow = clamp(Math.floor(this.scrollY / this.rowH), 0, this.rows.length - 1);
+    const lastRow = clamp(Math.ceil((this.scrollY + h) / this.rowH), 0, this.rows.length - 1);
+    const visible = this.rows.slice(firstRow, lastRow + 1);
     const endX = this.x(len);
+    const rowW = Math.min(w, endX) - this.gutter;
 
-    // rows
-    for (let p = top; p >= bottom; p--) {
+    // rows: without a key, shade black keys; with one, shade notes outside the scale and tint the tonic
+    for (const p of visible) {
       const y = this.y(p);
-      if (isBlackKey(p)) {
+      const shaded = key ? !inScale(p, key) : isBlackKey(p);
+      if (shaded) {
         ctx.fillStyle = c['row-black'];
-        ctx.fillRect(this.gutter, y, Math.min(w, endX) - this.gutter, this.rowH);
+        ctx.fillRect(this.gutter, y, rowW, this.rowH);
       }
-      if (p % 12 === 0) {
+      if (key && degreeOf(p, key) === 0) {
+        ctx.fillStyle = c['tonic-row'];
+        ctx.fillRect(this.gutter, y, rowW, this.rowH);
+      }
+      if (key ? degreeOf(p, key) === 0 : p % 12 === 0) {
         ctx.fillStyle = c['grid-strong'];
-        ctx.fillRect(this.gutter, y + this.rowH - 1, Math.min(w, endX) - this.gutter, 1);
+        ctx.fillRect(this.gutter, y + this.rowH - 1, rowW, 1);
+      } else if (this.fold) {
+        ctx.fillStyle = c.grid;
+        ctx.fillRect(this.gutter, y + this.rowH - 1, rowW, 1);
       }
     }
 
@@ -346,7 +416,7 @@ export class PianoRoll {
       const d = this.drag;
       if (d.kind === 'move' && d.note.id === n.id) {
         start += d.dTick;
-        pitch = clamp(pitch + d.dPitch, MIN_PITCH, MAX_PITCH);
+        pitch = this.movedPitch(pitch, d.dRows);
       }
       if (d.kind === 'resize' && d.note.id === n.id) dur = d.dur;
       const x0 = this.x(start) + 1;
@@ -354,10 +424,32 @@ export class PianoRoll {
       if (x1 < this.gutter || x0 > w) continue;
       const y0 = this.y(pitch) + 2;
       const selected = n.id === this.selectedId;
-      ctx.fillStyle = c.note;
+      const deg = key ? degreeOf(pitch, key) : 0;
+      ctx.fillStyle = !key ? c.note : deg < 0 ? c.chromatic : c['deg' + deg] || c.note;
       ctx.globalAlpha = this.recording ? 0.35 : 1;
       roundRect(ctx, x0, y0, Math.max(4, x1 - x0), this.rowH - 4, r);
       ctx.fill();
+      if (key && deg < 0 && !selected) {
+        // outside the scale: dashed outline so it stands out without colour
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = c.accent;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      if (n.snappedFrom !== undefined) {
+        // moved by scale snapping: a small mark at the start, arrow toward where it was
+        const up = n.snappedFrom > n.pitch;
+        const mx = x0 + 7;
+        const my = y0 + (this.rowH - 4) / 2;
+        ctx.fillStyle = c.bg;
+        ctx.beginPath();
+        ctx.moveTo(mx - 4, my + (up ? 2 : -2));
+        ctx.lineTo(mx + 4, my + (up ? 2 : -2));
+        ctx.lineTo(mx, my + (up ? -3 : 3));
+        ctx.closePath();
+        ctx.fill();
+      }
       if (selected) {
         ctx.strokeStyle = c.accent;
         ctx.lineWidth = 2.5;
@@ -379,7 +471,7 @@ export class PianoRoll {
       let prev: TracePoint | null = null;
       for (const pt of this.trace) {
         const x = this.x(pt.tick);
-        const y = (MAX_PITCH - pt.pitch + 0.5) * this.rowH - this.scrollY;
+        const y = (this.rowPos(pt.pitch) + 0.5) * this.rowH - this.scrollY;
         if (prev && pt.tick - prev.tick < PPQ / 8 && Math.abs(pt.pitch - prev.pitch) < 3) ctx.lineTo(x, y);
         else ctx.moveTo(x, y);
         prev = pt;
@@ -403,12 +495,21 @@ export class PianoRoll {
     ctx.fillRect(this.gutter - 1, 0, 1, h);
     ctx.font = '600 11px ' + getComputedStyle(document.body).fontFamily;
     ctx.textBaseline = 'middle';
-    for (let p = top; p >= bottom; p--) {
-      const isC = p % 12 === 0;
-      if (!isC && this.rowH < 22) continue;
-      if (!isC && p % 12 !== 7) continue;
-      ctx.fillStyle = isC ? c.ink : c['ink-soft'];
-      ctx.fillText(noteName(p), 6, this.y(p) + this.rowH / 2);
+    for (const p of visible) {
+      let label: string | null = null;
+      let strong = false;
+      if (key) {
+        const d = degreeOf(p, key);
+        strong = d === 0;
+        // folded rows are all scale notes: name them all
+        if (d === 0 || this.fold || (d === 4 && this.rowH >= 22)) label = spellPitch(p, key);
+      } else {
+        strong = p % 12 === 0;
+        if (strong || (p % 12 === 7 && this.rowH >= 22)) label = noteName(p);
+      }
+      if (!label) continue;
+      ctx.fillStyle = strong ? c.ink : c['ink-soft'];
+      ctx.fillText(label, 6, this.y(p) + this.rowH / 2);
     }
   }
 }

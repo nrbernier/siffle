@@ -3,6 +3,7 @@
 import { PPQ } from './config';
 import type { Song } from './model';
 import { sectionTicks } from './model';
+import { keySignature } from './theory';
 
 const GM_PROGRAM: Record<string, number> = {
   triangle: 73, // flute
@@ -65,6 +66,11 @@ export function songToMidi(song: Song): Uint8Array {
     { tick: 0, order: 1, bytes: [0xff, 0x51, 0x03, (mpq >> 16) & 0xff, (mpq >> 8) & 0xff, mpq & 0xff] },
     { tick: 0, order: 2, bytes: [0xff, 0x58, 0x04, num, Math.log2(den), 24, 8] },
   ];
+  // Key signature: modes use their parent major's signature (plan section 9);
+  // minor keys are flagged as minor.
+  const sf = keySignature(song.key);
+  const minor = song.key.mode === 'minor' || song.key.mode === 'harmonicMinor' ? 1 : 0;
+  meta.push({ tick: 0, order: 2, bytes: [0xff, 0x59, 0x02, sf & 0xff, minor] });
   let offset = 0;
   for (const s of order) {
     meta.push({ tick: offset, order: 3, bytes: text(0x06, s.name) });

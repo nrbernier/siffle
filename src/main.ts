@@ -3,7 +3,25 @@ import { Engine, type RecordSession } from './audio/engine';
 import { MODES, PPQ, type InputMode } from './core/config';
 import { songToMidi } from './core/midi';
 import { encodeWav, noteRefs, slug, type TakeFile, type TakeNoteRef } from './core/takefile';
-import { createSong, isSong, sectionTicks, type Grid, type Note, type Song, type Track } from './core/model';
+import { createSong, sectionTicks, type Grid, type Note, type Song, type Track } from './core/model';
+import { migrateSong, parseSongFile, SongFileError, songFileName, songFileText } from './core/songfile';
+import {
+  changeMode,
+  degreeOf,
+  detectKey,
+  keyName,
+  MODE_NAMES,
+  MODE_ORDER,
+  snapToScale,
+  spellPitch,
+  spellScale,
+  transposeNotes,
+  unsnap,
+  type Key,
+  type KeyResult,
+  type Mode,
+} from './core/theory';
+import * as db from './store/db';
 import { GRID_LABELS, GRID_TICKS, quantizeTake, type ConcreteGrid } from './core/quantize';
 import { rawToTake } from './core/take';
 import { isVoiced, transcribe } from './core/transcribe';
@@ -13,8 +31,9 @@ import { PianoRoll } from './ui/pianoroll';
 // Reveal the app before the canvas measures itself (see the boot note in index.html).
 document.documentElement.classList.add('ready');
 
-const STORE_KEY = 'siffle:song';
+const STORE_KEY = 'siffle:song'; // the open song, mirrored here so the app starts without waiting
 const PREFS_KEY = 'siffle:prefs';
+const BACKUPS_KEY = 'siffle:backups'; // song id → when it was last saved as a file
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const app = document.querySelector<HTMLElement>('.app')!;
@@ -23,6 +42,8 @@ const statusEl = $<HTMLParagraphElement>('status');
 // --- state ---------------------------------------------------------------
 
 let song: Song = load() ?? createSong();
+// Key detection (plan section 6): rerun after every change; the user's choice is final.
+let keyResult: KeyResult | null = null;
 let mode: InputMode = (loadPrefs().mode as InputMode) in MODES ? (loadPrefs().mode as InputMode) : 'whistle';
 let lastGrid: ConcreteGrid | null = null;
 const undoStack: string[] = [];
@@ -73,14 +94,13 @@ let recordingTicks: number | null = null;
 function load(): Song | null {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    const s = raw ? JSON.parse(raw) : null;
-    return isSong(s) ? s : null;
+    return raw ? migrateSong(JSON.parse(raw)) : null;
   } catch {
     return null;
   }
 }
 
-function loadPrefs(): { mode?: string; metro?: boolean; freeLength?: boolean } {
+function loadPrefs(): { mode?: string; metro?: boolean; freeLength?: boolean; fold?: boolean } {
   try {
     return JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}');
   } catch {
@@ -88,12 +108,77 @@ function loadPrefs(): { mode?: string; metro?: boolean; freeLength?: boolean } {
   }
 }
 
-function save(): void {
+function saveLocal(): void {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(song));
-    localStorage.setItem(PREFS_KEY, JSON.stringify({ mode, metro: metro.checked, freeLength }));
   } catch {
     /* storage full or blocked: keep working in memory */
+  }
+}
+
+function savePrefs(): void {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ mode, metro: metro.checked, freeLength, fold: roll.fold }));
+  } catch {
+    /* ignore */
+  }
+}
+
+// --- song library (IndexedDB, plan section 10) -----------------------------
+
+let dirty = false;
+let dbTimer = 0;
+const storedIds = new Set<string>();
+
+/** Autosave: the open song right away to localStorage, to the library 1 s after the last change. */
+function save(): void {
+  saveLocal();
+  dirty = true;
+  window.clearTimeout(dbTimer);
+  dbTimer = window.setTimeout(() => void flushDb(), 1000);
+}
+
+const isBlank = (s: Song) => s.title === 'Untitled' && s.sections.every((x) => x.tracks.every((t) => !t.notes.length));
+
+async function flushDb(): Promise<void> {
+  window.clearTimeout(dbTimer);
+  if (!dirty) return;
+  dirty = false;
+  // an empty new song does not clutter the list until it has something in it
+  if (isBlank(song) && !storedIds.has(song.id)) return;
+  const copy = structuredClone(song);
+  if (await db.putSong(copy)) storedIds.add(copy.id);
+}
+
+function loadBackups(): Record<string, string> {
+  try {
+    return JSON.parse(localStorage.getItem(BACKUPS_KEY) ?? '{}') ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function noteBackup(id: string): void {
+  try {
+    localStorage.setItem(BACKUPS_KEY, JSON.stringify({ ...loadBackups(), [id]: new Date().toISOString() }));
+  } catch {
+    /* ignore */
+  }
+}
+
+async function initLibrary(): Promise<void> {
+  if (!(await db.available())) return;
+  for (const m of await db.listSongs()) storedIds.add(m.id);
+  // the song that was open (also the one from before the library existed)
+  if (!storedIds.has(song.id) && !isBlank(song)) {
+    if (await db.putSong(structuredClone(song))) storedIds.add(song.id);
+  }
+  // Ask the browser not to clear the songs. Safari in particular may drop
+  // data of sites that are not on the home screen.
+  try {
+    if (navigator.storage?.persist && !(await navigator.storage.persisted())) await navigator.storage.persist();
+  } catch {
+    /* ignore */
   }
 }
 
@@ -106,9 +191,30 @@ function commit(change: () => void): void {
 }
 
 function afterChange(): void {
+  updateKey();
   save();
   syncControls();
   roll.draw();
+}
+
+/** Detect the key from what was sung (snapped notes count at their original pitch). */
+function updateKey(): void {
+  const notes = melody().notes.map((n) => (n.snappedFrom === undefined ? n : { ...n, pitch: n.snappedFrom }));
+  keyResult = notes.length ? detectKey(notes, { beatsPerBar: song.timeSig[0] }) : null;
+  const top = keyResult?.candidates[0];
+  if (top && !song.key.chosenByUser && (top.tonicPc !== song.key.tonicPc || top.mode !== song.key.mode)) {
+    song.key = { tonicPc: top.tonicPc, mode: top.mode, chosenByUser: false };
+  }
+}
+
+/** The key shown in the roll: none until there are notes or the user picked one. */
+function shownKey(): Key | null {
+  return melody().notes.length || song.key.chosenByUser ? song.key : null;
+}
+
+function pitchName(p: number): string {
+  const k = shownKey();
+  return k ? spellPitch(p, k) : noteName(p);
 }
 
 function undo(): void {
@@ -132,6 +238,7 @@ const roll = new PianoRoll($<HTMLCanvasElement>('roll'), {
   getNotes: () => melody().notes,
   getLengthTicks: () => recordingTicks ?? lengthTicks(),
   getBeatsPerBar: () => song.timeSig[0],
+  getKey: () => shownKey(),
   onAdd: (tick, pitch) => {
     commit(() => {
       const notes = melody().notes;
@@ -153,6 +260,7 @@ const roll = new PianoRoll($<HTMLCanvasElement>('roll'), {
       n.pitch = pitch;
       n.durTick = Math.min(n.durTick, lengthTicks() - tick);
       delete n.raw;
+      delete n.snappedFrom;
       sortNotes();
     }),
   onResize: (id, dur) =>
@@ -164,9 +272,14 @@ const roll = new PianoRoll($<HTMLCanvasElement>('roll'), {
     }),
   onSelect: (id) => {
     $<HTMLButtonElement>('delete').disabled = !id;
-    if (id) {
-      const n = find(id);
-      if (n) say(`${noteName(n.pitch)}, ${describeLength(n.durTick)}. Drag to move, drag the right edge to resize.`);
+    const n = id ? find(id) : undefined;
+    $<HTMLButtonElement>('revertSnap').hidden = n?.snappedFrom === undefined;
+    if (n) {
+      const k = shownKey();
+      let extra = 'Drag to move, drag the right edge to resize.';
+      if (n.snappedFrom !== undefined) extra = `Snapped to the scale from ${pitchName(n.snappedFrom)}.`;
+      else if (k && degreeOf(n.pitch, k) < 0) extra = `Outside ${keyName(k)}.`;
+      say(`${pitchName(n.pitch)}, ${describeLength(n.durTick)}. ${extra}`);
     }
   },
   onPreview: (p) => preview(p),
@@ -225,6 +338,15 @@ function syncControls(): void {
   const sel = roll.selectedId ? find(roll.selectedId) : undefined;
   if (roll.selectedId && !sel) roll.select(null);
   $<HTMLButtonElement>('delete').disabled = !sel;
+  $<HTMLButtonElement>('revertSnap').hidden = sel?.snappedFrom === undefined;
+  // key chip
+  const k = shownKey();
+  $('keyName').textContent = k ? keyName(k) : '–';
+  $('keyBtn').classList.toggle('unsure', !!k && !song.key.chosenByUser && !!keyResult?.ambiguous);
+  const foldBtn = $<HTMLButtonElement>('fold');
+  foldBtn.hidden = !k;
+  foldBtn.setAttribute('aria-pressed', String(roll.fold));
+  if (keyDialog.open) renderKeyDialog();
   // Editing snaps to sixteenths, or to triplets when the take is in triplets.
   const g = melody().grid;
   const concrete: ConcreteGrid = g === 'auto' ? (lastGrid ?? 's') : g;
@@ -240,7 +362,7 @@ titleEl.addEventListener('keydown', (e) => {
 for (const b of document.querySelectorAll<HTMLButtonElement>('[data-mode]')) {
   b.addEventListener('click', () => {
     mode = b.dataset.mode as InputMode;
-    save();
+    savePrefs();
     syncControls();
   });
 }
@@ -273,7 +395,7 @@ repeatButton($('faster'), () => setTempo(song.tempoBpm + 1));
 barsEl.addEventListener('change', () => {
   if (barsEl.value === 'free') {
     freeLength = true;
-    save();
+    savePrefs();
     say('Recording runs until you tap stop. The song gets as many bars as you whistled.');
     return;
   }
@@ -305,7 +427,7 @@ function requantize(): void {
   if (!recorded.length) return;
   const manual = track.notes.filter((n) => !n.raw);
   const q = quantizeTake(
-    recorded.map((n) => ({ raw: n.raw!, pitch: n.pitch, vel: n.vel })),
+    recorded.map((n) => ({ raw: n.raw!, pitch: n.pitch, vel: n.vel, snappedFrom: n.snappedFrom })),
     track.grid,
     lengthTicks(),
   );
@@ -322,12 +444,7 @@ function transposeAll(semis: number): void {
     say('That would go off the keyboard.');
     return;
   }
-  commit(() => {
-    for (const n of targets) {
-      n.pitch += semis;
-      if (n.raw) n.raw = { ...n.raw, pitchFloat: n.raw.pitchFloat + semis };
-    }
-  });
+  commit(() => transposeNotes(targets, semis));
   roll.centerOn(notes.map((n) => n.pitch));
   say(semis > 0 ? 'Up an octave.' : 'Down an octave.');
 }
@@ -345,22 +462,11 @@ function deleteSelected(): void {
   say('Note deleted.');
 }
 
-$('new').addEventListener('click', () => {
-  if (melody().notes.length && !confirm('Start a new song? The current one is replaced (Undo brings it back).')) return;
-  stopAll();
-  forgetTake();
-  commit(() => {
-    const fresh = createSong();
-    fresh.tempoBpm = song.tempoBpm;
-    song = fresh;
-  });
-  say('New song. Tap the red button, wait for four clicks, then whistle.');
-});
 
 $('zoomIn').addEventListener('click', () => roll.zoom(1.25));
 $('zoomOut').addEventListener('click', () => roll.zoom(0.8));
 metro.addEventListener('change', () => {
-  save();
+  savePrefs();
   if (playback) restartPlayback();
 });
 
@@ -560,10 +666,15 @@ async function record(): Promise<void> {
   const bars = freeBars ?? section().bars;
   const q = quantizeTake(take, melody().grid, sectionTicks(song, { ...section(), bars }));
   if (!q.notes.length) return noNotes();
+  let snapped = 0;
   commit(() => {
     section().bars = bars;
     lastGrid = q.grid;
     melody().notes = q.notes;
+    if (melody().scaleSnap) {
+      updateKey();
+      snapped = snapToScale(melody().notes, song.key);
+    }
   });
   rememberTake(noteRefs(melody().notes));
   const n = melody().notes.length;
@@ -573,7 +684,9 @@ async function record(): Promise<void> {
   const timing = calibrationNote;
   const gridName = lastGrid ? GRID_LABELS[lastGrid] : '';
   const barsText = freeBars ? ` in ${freeBars} bar${freeBars === 1 ? '' : 's'}` : '';
-  say(`${n} note${n === 1 ? '' : 's'}${barsText} on a ${gridName} grid, ${tuning}.${timing} Tap Play to hear it.`);
+  const keyText = ` Key: ${keyName(song.key)}${!song.key.chosenByUser && keyResult?.ambiguous ? ' (not sure, tap Key)' : ''}.`;
+  const snapText = snapped ? ` ${snapped} note${snapped === 1 ? '' : 's'} snapped to the scale.` : '';
+  say(`${n} note${n === 1 ? '' : 's'}${barsText} on a ${gridName} grid, ${tuning}.${timing}${keyText}${snapText} Tap Play to hear it.`);
 }
 
 // --- export --------------------------------------------------------------
@@ -586,23 +699,9 @@ $('export').addEventListener('click', async () => {
   const bytes = songToMidi(song);
   const name = (song.title.trim() || 'siffle').replace(/[^\p{L}\p{N} _-]/gu, '').trim() + '.mid';
   const file = new File([bytes as Uint8Array<ArrayBuffer>], name, { type: 'audio/midi' });
-  const touch = matchMedia('(pointer: coarse)').matches;
-  if (touch && navigator.canShare?.({ files: [file] })) {
-    try {
-      await navigator.share({ files: [file], title: song.title });
-      say('MIDI exported.');
-      return;
-    } catch (e) {
-      if ((e as DOMException).name === 'AbortError') return;
-    }
-  }
-  const url = URL.createObjectURL(file);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  a.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-  say(`Saved ${name}.`);
+  const how = await deliver([file]);
+  if (how === 'shared') say('MIDI exported.');
+  else if (how === 'downloaded') say(`Saved ${name}.`);
 });
 
 // --- debug capture -------------------------------------------------------
@@ -659,15 +758,15 @@ takeDialog.querySelector('form')!.addEventListener('submit', async (e) => {
 });
 
 /** Share sheet on phones, downloads elsewhere. */
-async function deliver(files: File[]): Promise<void> {
+async function deliver(files: File[]): Promise<'shared' | 'downloaded' | 'cancelled'> {
   const touch = matchMedia('(pointer: coarse)').matches;
   if (touch && navigator.canShare?.({ files })) {
     sharing = true;
     try {
       await navigator.share({ files });
-      return;
+      return 'shared';
     } catch (e) {
-      if ((e as DOMException).name === 'AbortError') return;
+      if ((e as DOMException).name === 'AbortError') return 'cancelled';
     } finally {
       sharing = false;
     }
@@ -682,7 +781,297 @@ async function deliver(files: File[]): Promise<void> {
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     }, i * 300),
   );
+  return 'downloaded';
 }
+
+// --- key ----------------------------------------------------------------
+
+const keyDialog = $<HTMLDialogElement>('keyDialog');
+const modeSel = $<HTMLSelectElement>('modeSel');
+const snapChk = $<HTMLInputElement>('snapChk');
+const foldChk = $<HTMLInputElement>('foldChk');
+
+$('keyBtn').addEventListener('click', () => {
+  renderKeyDialog();
+  keyDialog.showModal();
+});
+
+const sameKey = (a: Key, b: Key) => a.tonicPc === b.tonicPc && a.mode === b.mode;
+
+function renderKeyDialog(): void {
+  const list = $('keyList');
+  list.replaceChildren();
+  const cands = keyResult?.candidates ?? [];
+  const intro = $('keyIntro');
+  if (!cands.length) intro.textContent = 'Record or add some notes and Siffle will suggest a key.';
+  else if (keyResult?.ambiguous) intro.textContent = 'The tune fits more than one key. Pick the one where the tune sounds at home.';
+  else intro.textContent = 'Best guess first. Tap another key to choose it.';
+
+  for (const c of cands) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cand';
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-checked', String(sameKey(c, song.key)));
+    const head = document.createElement('span');
+    head.className = 'head';
+    const name = document.createElement('span');
+    name.textContent = keyName(c);
+    const pct = document.createElement('span');
+    pct.className = 'pct';
+    pct.textContent = `${Math.round(c.confidence * 100)}%`;
+    head.append(name, pct);
+    const why = document.createElement('ul');
+    why.className = 'why';
+    for (const line of c.explanation) {
+      const li = document.createElement('li');
+      li.textContent = line;
+      why.append(li);
+    }
+    b.append(head, why);
+    b.addEventListener('click', () => chooseKey({ tonicPc: c.tonicPc, mode: c.mode }));
+    list.append(b);
+  }
+
+  const chosen = $('keyChosen');
+  chosen.replaceChildren();
+  chosen.hidden = !song.key.chosenByUser;
+  if (song.key.chosenByUser) {
+    const top = cands[0];
+    let text = `You chose ${keyName(song.key)}. Siffle keeps it while you edit.`;
+    if (top && !sameKey(top, song.key)) text += ` The notes fit ${keyName(top)} better.`;
+    chosen.append(text + ' ');
+    const auto = document.createElement('button');
+    auto.type = 'button';
+    auto.className = 'linkish';
+    auto.textContent = 'Let Siffle choose';
+    auto.addEventListener('click', () => {
+      commit(() => {
+        song.key.chosenByUser = false;
+        updateKey();
+        resnap();
+      });
+      say(`Key: ${keyName(song.key)}.`);
+    });
+    chosen.append(auto);
+  }
+
+  $('trName').textContent = shownKey() ? `now ${keyName(song.key)}` : '';
+  modeSel.replaceChildren();
+  const modes: Mode[] = MODE_ORDER.includes(song.key.mode) ? MODE_ORDER : [...MODE_ORDER, song.key.mode];
+  for (const m of modes) modeSel.append(new Option(keyName({ tonicPc: song.key.tonicPc, mode: m }), m, false, m === song.key.mode));
+  snapChk.checked = !!melody().scaleSnap;
+  foldChk.checked = roll.fold;
+}
+
+/** Re-apply scale snapping after the key changed. Call inside commit(). */
+function resnap(): void {
+  if (!melody().scaleSnap) return;
+  unsnap(melody().notes);
+  snapToScale(melody().notes, song.key);
+}
+
+function chooseKey(k: Key): void {
+  if (sameKey(k, song.key) && song.key.chosenByUser) return;
+  commit(() => {
+    song.key = { ...k, chosenByUser: true };
+    resnap();
+  });
+  say(`Key set to ${keyName(song.key)}.`);
+}
+
+function pitchedNotes(): Note[] {
+  return song.sections.flatMap((s) => s.tracks.filter((t) => t.kind !== 'perc').flatMap((t) => t.notes));
+}
+
+function transposeSong(semis: number): void {
+  const notes = pitchedNotes();
+  if (notes.some((n) => n.pitch + semis < 24 || n.pitch + semis > 108)) {
+    say('That would go off the keyboard.');
+    return;
+  }
+  commit(() => {
+    transposeNotes(notes, semis);
+    song.key.tonicPc = (song.key.tonicPc + semis + 12) % 12;
+  });
+  if (playback) restartPlayback();
+  say(`Transposed to ${keyName(song.key)}.`);
+}
+$('trDown').addEventListener('click', () => transposeSong(-1));
+$('trUp').addEventListener('click', () => transposeSong(1));
+
+modeSel.addEventListener('change', () => {
+  const to = modeSel.value as Mode;
+  if (to === song.key.mode) return;
+  const from = keyName(song.key);
+  commit(() => {
+    changeMode(melody().notes, song.key, to);
+    song.key = { tonicPc: song.key.tonicPc, mode: to, chosenByUser: true };
+    resnap();
+  });
+  if (playback) restartPlayback();
+  const tonic = spellScale(song.key)[0];
+  say(`From ${from} to ${tonic} ${MODE_NAMES[to]}: each note moved to the same step of the new scale. Undo goes back.`);
+});
+
+snapChk.addEventListener('change', () => {
+  let n = 0;
+  const on = snapChk.checked;
+  commit(() => {
+    melody().scaleSnap = on;
+    n = on ? snapToScale(melody().notes, song.key) : unsnap(melody().notes);
+  });
+  if (on) say(n ? `${n} note${n === 1 ? '' : 's'} snapped to ${keyName(song.key)}.` : `No notes needed snapping to ${keyName(song.key)}.`);
+  else say(n ? `${n} note${n === 1 ? '' : 's'} back where you sang them.` : 'Snapping off.');
+});
+
+function setFold(on: boolean): void {
+  roll.fold = on;
+  savePrefs();
+  syncControls();
+  roll.draw();
+  say(on ? 'Showing only the notes of the scale.' : 'Showing all notes.');
+}
+foldChk.addEventListener('change', () => setFold(foldChk.checked));
+$('fold').addEventListener('click', () => setFold(!roll.fold));
+
+$('revertSnap').addEventListener('click', () => {
+  const n = roll.selectedId ? find(roll.selectedId) : undefined;
+  if (n?.snappedFrom === undefined) return;
+  const from = n.pitch;
+  commit(() => {
+    n.pitch = n.snappedFrom!;
+    delete n.snappedFrom;
+    if (n.raw) delete n.raw; // a hand choice now: re-snapping must not move it again
+  });
+  preview(n.pitch);
+  say(`Back to ${pitchName(n.pitch)} (was snapped to ${pitchName(from)}).`);
+});
+
+// --- songs ----------------------------------------------------------------
+
+const songsDialog = $<HTMLDialogElement>('songsDialog');
+const importFile = $<HTMLInputElement>('importFile');
+
+$('songs').addEventListener('click', async () => {
+  await renderSongs();
+  songsDialog.showModal();
+});
+
+const DATE = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
+const DATE_TIME = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+
+async function renderSongs(message = ''): Promise<void> {
+  await flushDb();
+  const metas = await db.listSongs();
+  const backups = loadBackups();
+  const list = $('songList');
+  list.replaceChildren();
+  // the open song is always listed, even before it is stored
+  if (!metas.some((m) => m.id === song.id)) metas.unshift({ ...db.metaOf(song) });
+  for (const m of metas) {
+    const li = document.createElement('li');
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'open';
+    open.setAttribute('aria-current', String(m.id === song.id));
+    const b = document.createElement('b');
+    b.textContent = m.title;
+    const small = document.createElement('small');
+    const parts = [m.id === song.id ? 'open now' : DATE_TIME.format(m.updated), `${m.notes} note${m.notes === 1 ? '' : 's'}`];
+    if (backups[m.id]) parts.push(`file saved ${DATE.format(new Date(backups[m.id]))}`);
+    small.textContent = parts.join(' · ');
+    open.append(b, small);
+    open.addEventListener('click', async () => {
+      if (m.id === song.id) return songsDialog.close();
+      const s = await db.getSong(m.id);
+      if (!s) return void renderSongs('That song could not be read.');
+      songsDialog.close();
+      await openSong(s, `Opened “${s.title}”.`);
+    });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del';
+    del.textContent = '✕';
+    del.setAttribute('aria-label', `Delete ${m.title}`);
+    del.addEventListener('click', async () => {
+      if (!confirm(`Delete “${m.title}”? This cannot be undone.`)) return;
+      await db.deleteSong(m.id);
+      storedIds.delete(m.id);
+      if (m.id === song.id) {
+        const next = (await db.listSongs())[0];
+        const s = next ? await db.getSong(next.id) : null;
+        await openSong(s ?? freshSong(), s ? `Deleted. Opened “${s.title}”.` : 'Deleted. Here is a new song.', false);
+      }
+      await renderSongs(`Deleted “${m.title}”.`);
+    });
+    li.append(open, del);
+    list.append(li);
+  }
+
+  const note = $('songsNote');
+  const standalone = matchMedia('(display-mode: standalone)').matches || (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  let text = (await db.available())
+    ? 'Songs are kept in this browser. Save the ones you care about as files now and then.'
+    : 'This browser does not allow a song list here, so only the open song is kept. Save it as a file to keep it.';
+  if (!standalone) text += ' Adding Siffle to your home screen helps the browser keep them.';
+  note.textContent = message ? `${message} ${text}` : text;
+}
+
+function freshSong(): Song {
+  const s = createSong();
+  s.tempoBpm = song.tempoBpm;
+  return s;
+}
+
+/** Switch to another song. Each song has its own undo history. */
+async function openSong(next: Song, message: string, flush = true): Promise<void> {
+  stopAll();
+  forgetTake();
+  if (flush) await flushDb();
+  window.clearTimeout(dbTimer);
+  dirty = false;
+  song = next;
+  undoStack.length = 0;
+  lastGrid = null;
+  roll.select(null);
+  updateKey();
+  saveLocal();
+  syncControls();
+  roll.centerOn(melody().notes.length ? melody().notes.map((n) => n.pitch) : [72]);
+  say(message);
+}
+
+$('newBtn').addEventListener('click', async () => {
+  songsDialog.close();
+  await openSong(freshSong(), 'New song. Your other songs are under Songs. Tap the red button, wait for four clicks, then whistle.');
+});
+
+$('backupBtn').addEventListener('click', async () => {
+  const file = new File([songFileText(song)], songFileName(song), { type: 'application/json' });
+  const how = await deliver([file]);
+  if (how === 'cancelled') return;
+  noteBackup(song.id);
+  await renderSongs(how === 'shared' ? 'Song file shared.' : `Saved ${file.name}.`);
+});
+
+$('importBtn').addEventListener('click', () => importFile.click());
+importFile.addEventListener('change', async () => {
+  const f = importFile.files?.[0];
+  importFile.value = '';
+  if (!f) return;
+  try {
+    const s = parseSongFile(await f.text());
+    // never overwrite a song in the list: an opened file becomes a new song
+    if (storedIds.has(s.id) || s.id === song.id) s.id = newId();
+    await flushDb();
+    if (await db.putSong(structuredClone(s))) storedIds.add(s.id);
+    songsDialog.close();
+    await openSong(s, `Opened “${s.title}” from ${f.name}.`, false);
+  } catch (e) {
+    await renderSongs(e instanceof SongFileError ? e.message : 'That file could not be read.');
+  }
+});
 
 // --- keyboard (desktop) --------------------------------------------------
 
@@ -705,6 +1094,7 @@ window.addEventListener('keydown', (e) => {
     commit(() => {
       n.pitch = p;
       delete n.raw;
+      delete n.snappedFrom;
     });
     preview(p);
   } else if (e.key === 'Escape') {
@@ -721,12 +1111,19 @@ document.addEventListener('touchmove', (e) => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && !sharing) forgetTake();
-  if (document.hidden) stopAll();
+  if (document.hidden) {
+    stopAll();
+    void flushDb();
+  }
 });
+window.addEventListener('pagehide', () => void flushDb());
 
 // --- start ---------------------------------------------------------------
 
+roll.fold = !!loadPrefs().fold;
+updateKey();
 syncControls();
+void initLibrary();
 if (melody().notes.length) {
   roll.centerOn(melody().notes.map((n) => n.pitch));
   say('Welcome back. Your last song is loaded.');

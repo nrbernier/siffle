@@ -2,6 +2,7 @@
 
 import { PPQ } from './config';
 import { newId } from './util';
+import type { Mode } from './theory';
 
 export type Grid = 'auto' | 'e' | 's' | 'et';
 
@@ -18,6 +19,7 @@ export interface Note {
   durTick: number;
   vel: number;
   raw?: RawTiming; // present until the note is edited by hand
+  snappedFrom?: number; // original pitch if scale snapping moved it (plan section 6)
 }
 
 export interface Track {
@@ -28,6 +30,7 @@ export interface Track {
   muted: boolean;
   generated: boolean;
   grid: Grid;
+  scaleSnap?: boolean; // snap recorded notes to the key's scale
   notes: Note[];
 }
 
@@ -44,7 +47,7 @@ export interface Song {
   title: string;
   tempoBpm: number;
   timeSig: [number, number];
-  key: { tonicPc: number; mode: string; chosenByUser: boolean };
+  key: { tonicPc: number; mode: Mode; chosenByUser: boolean };
   sections: Section[];
   arrangement: string[];
 }

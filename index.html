@@ -33,7 +33,7 @@
           <svg viewBox="0 0 32 32" width="22" height="22"><path d="M3 22c4-9 8-9 11-3s7 6 10-4" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/><circle cx="27" cy="9" r="3" fill="currentColor"/></svg>
         </span>
         <input id="title" class="title" value="Untitled" aria-label="Song title" spellcheck="false" />
-        <button id="new" class="ghost" type="button">New</button>
+        <button id="songs" class="ghost" type="button">Songs</button>
       </header>
 
       <div class="strip" role="toolbar" aria-label="Recording settings">
@@ -41,6 +41,7 @@
           <button type="button" role="radio" data-mode="whistle" aria-checked="true">Whistle</button>
           <button type="button" role="radio" data-mode="voice" aria-checked="false">Hum</button>
         </div>
+        <button id="keyBtn" type="button" class="ghost keychip" aria-haspopup="dialog">Key: <b id="keyName">–</b></button>
         <div class="tempo" aria-label="Tempo">
           <button id="slower" type="button" class="ghost small" aria-label="Slower">−</button>
           <span><b id="bpm">100</b> bpm</span>
@@ -70,6 +71,9 @@
       <main class="roll">
         <canvas id="roll" aria-label="Piano roll. Tap empty space to add a note, tap a note to select it, drag to move."></canvas>
         <div class="zoom">
+          <button id="fold" type="button" class="fold" aria-pressed="false" aria-label="Show only the notes of the scale" title="Show only the notes of the scale">
+            <svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 9h16M4 15h16" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="2 3" class="extra"/></svg>
+          </button>
           <button id="zoomOut" type="button" aria-label="Zoom out">−</button>
           <button id="zoomIn" type="button" aria-label="Zoom in">+</button>
         </div>
@@ -107,6 +111,7 @@
 
       <div class="secondary">
         <button id="delete" type="button" class="ghost" disabled>Delete note</button>
+        <button id="revertSnap" type="button" class="ghost" hidden>Undo snap</button>
         <button id="export" type="button" class="ghost">Export MIDI</button>
       </div>
     </div>
@@ -125,6 +130,45 @@
         </div>
       </form>
     </dialog>
+    <dialog id="keyDialog" class="sheet wide" aria-labelledby="keyTitle">
+      <form method="dialog">
+        <h2 id="keyTitle">Key</h2>
+        <p id="keyIntro"></p>
+        <div id="keyList" class="cands" role="radiogroup" aria-label="Possible keys"></div>
+        <p id="keyChosen" class="note" hidden></p>
+        <div class="row">
+          <span class="label">Transpose</span>
+          <button id="trDown" type="button" class="ghost small" aria-label="Down a semitone">−</button>
+          <button id="trUp" type="button" class="ghost small" aria-label="Up a semitone">+</button>
+          <span id="trName" class="muted"></span>
+        </div>
+        <label class="row">
+          <span class="label">Play it in</span>
+          <span class="pick"><select id="modeSel" aria-label="Change mode"></select></span>
+        </label>
+        <p class="note">Changing the mode moves each note to the same step of the new scale. Try major to minor.</p>
+        <label class="check block"><input id="snapChk" type="checkbox" /> Snap recorded notes to the scale</label>
+        <p class="note">Only notes you sang close to a scale note move. They get a small arrow, and Undo snap puts them back.</p>
+        <label class="check block"><input id="foldChk" type="checkbox" /> Show only the notes of the scale</label>
+        <div class="actions">
+          <button value="close" type="submit" class="primary">Done</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="songsDialog" class="sheet wide" aria-labelledby="songsTitle">
+      <form method="dialog">
+        <h2 id="songsTitle">Songs</h2>
+        <ul id="songList" class="songlist"></ul>
+        <p id="songsNote" class="note"></p>
+        <div class="actions wrap">
+          <button id="importBtn" type="button" class="ghost">Open a file…</button>
+          <button id="backupBtn" type="button" class="ghost">Save this song as a file</button>
+          <button id="newBtn" type="button" class="ghost">New song</button>
+          <button value="close" type="submit" class="primary">Done</button>
+        </div>
+      </form>
+    </dialog>
+    <input id="importFile" type="file" accept=".json,application/json" hidden />
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

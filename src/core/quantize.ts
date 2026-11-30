@@ -10,6 +10,7 @@ export interface TakeNote {
   raw: RawTiming;
   pitch: number;
   vel: number;
+  snappedFrom?: number;
 }
 
 export type ConcreteGrid = Exclude<Grid, 'auto'>;
@@ -149,6 +150,7 @@ export function quantizeTake(take: TakeNote[], grid: Grid, lengthTicks: number):
       durTick: Math.max(1, end - s.slot),
       vel: s.n.vel,
       raw: s.n.raw,
+      ...(s.n.snappedFrom !== undefined ? { snappedFrom: s.n.snappedFrom } : {}),
     };
   });
 
